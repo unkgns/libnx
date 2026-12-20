@@ -1,5 +1,6 @@
 // Copyright 2017 plutoo
 #include <string.h>
+#include <sys/reent.h>
 #include "types.h"
 #include "result.h"
 #include "kernel/svc.h"
@@ -15,6 +16,7 @@
 #define USER_TLS_BEGIN 0x180
 #define USER_TLS_END   (0x200 - sizeof(ThreadVars))
 #define NUM_TLS_SLOTS ((USER_TLS_END - USER_TLS_BEGIN) / sizeof(void*))
+#define TLS_DESTRUCTOR_ITERATIONS 4
 
 static Mutex g_threadMutex;
 static Thread* g_threadList;
@@ -194,29 +196,48 @@ Result threadCreate(
     return rc;
 }
 
-void threadExit(void) {
-    Thread* t = getThreadVars()->thread_ptr;
+void __libnx_thread_cleanup(void) {
+    ThreadVars* tv = getThreadVars();
+    Thread* t = tv->thread_ptr;
     if (!t)
         diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_NotInitialized));
 
-    u64 tls_mask = __atomic_load_n(&g_tlsUsageMask, __ATOMIC_SEQ_CST);
-    for (s32 i = 0; i < NUM_TLS_SLOTS; i ++) {
-        if (!(tls_mask & ((UINT64_C(1) << i))))
-            continue;
-        if (t->tls_array[i]) {
+    for (s32 pass = 0; pass < TLS_DESTRUCTOR_ITERATIONS && t->tls_array; pass++) {
+        bool ran_any = false;
+        u64 tls_mask = __atomic_load_n(&g_tlsUsageMask, __ATOMIC_SEQ_CST);
+        for (s32 i = 0; i < NUM_TLS_SLOTS; i++) {
+            if (!(tls_mask & (UINT64_C(1) << i)))
+                continue;
             void* old_value = t->tls_array[i];
-            t->tls_array[i] = NULL;
-            if (g_tlsDestructors[i])
-                g_tlsDestructors[i](old_value);
+            if (old_value) {
+                void (*dtor)(void*) = __atomic_load_n(&g_tlsDestructors[i], __ATOMIC_SEQ_CST);
+                if (dtor) {
+                    t->tls_array[i] = NULL;
+                    ran_any = true;
+                    dtor(old_value);
+                }
+            }
         }
+        if (!ran_any)
+            break;
     }
 
-    // libnx_malloc.a's allocator, when linked, releases the thread's
-    // pages, after the TLS destructors, which can still free memory.
+    struct _reent* reent = tv->reent;
+    if (reent && reent != _impure_ptr) {
+        // Prevent _reclaim_reent from closing inherited stdio streams.
+        reent->__cleanup = NULL;
+        _reclaim_reent(reent);
+        _REENT_INIT_PTR(reent);
+    }
+}
+
+void NX_NORETURN __libnx_thread_exit(void) {
+    // Release per-thread allocator pages after all user and pthread cleanups.
     extern void _mallocThreadExit(void) __attribute__((weak));
     if (_mallocThreadExit)
         _mallocThreadExit();
 
+    Thread* t = getThreadVars()->thread_ptr;
     mutexLock(&g_threadMutex);
     *t->prev_next = t->next;
     if (t->next)
@@ -227,6 +248,11 @@ void threadExit(void) {
     mutexUnlock(&g_threadMutex);
 
     svcExitThread();
+}
+
+void threadExit(void) {
+    __libnx_thread_cleanup();
+    __libnx_thread_exit();
 }
 
 Result threadStart(Thread* t) {

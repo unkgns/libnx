@@ -41,3 +41,6 @@ NX_INLINE size_t getTlsStartOffset(void)
     size_t tcb_sz = 2*sizeof(void*);
     return __tls_align > tcb_sz ? __tls_align : tcb_sz;
 }
+
+void __libnx_thread_cleanup(void);
+void NX_NORETURN __libnx_thread_exit(void);

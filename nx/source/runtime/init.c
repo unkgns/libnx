@@ -16,6 +16,7 @@ void virtmemSetup(void);
 void newlibSetup(void);
 void argvSetup(void);
 void __libnx_init_thread(void);
+void __libnx_reap_detached(void);
 void __libnx_init_time(void);
 void __libnx_init_cwd(void);
 
@@ -205,6 +206,7 @@ void __attribute__((weak)) NX_NORETURN __libnx_exit(int rc)
 {
     // Clean up services.
     __appExit();
+    __libnx_reap_detached();
 
     __nx_exit(0, envGetExitFuncPtr());
 }

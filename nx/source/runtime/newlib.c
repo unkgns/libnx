@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <sys/iosupport.h>
 #include <sys/time.h>
 #include <sys/lock.h>
@@ -22,11 +23,47 @@
 
 #define THRD_MAIN_HANDLE ((struct __pthread_t*)~(uintptr_t)0)
 
+enum
+{
+    DT_EXITING = 1,
+    DT_JOINABLE,
+    DT_DETACHED,
+};
+
 struct __pthread_t
 {
     Thread thr;
     void *rc;
+    int detach_state;
 };
+
+// A Horizon thread cannot unmap or free its own stack; each exiting detached
+// thread hands itself off here and reaps the previous one.
+static struct __pthread_t *g_exitedDetached;
+
+static void __thread_free(struct __pthread_t *t)
+{
+    if (R_SUCCEEDED(threadClose(&t->thr)))
+        __libnx_free(t);
+}
+
+static void __thread_reap_one(struct __pthread_t *t)
+{
+    if (t && R_SUCCEEDED(threadWaitForExit(&t->thr)))
+        __thread_free(t);
+}
+
+static void __thread_reap(void)
+{
+    if (!__atomic_load_n(&g_exitedDetached, __ATOMIC_RELAXED))
+        return;
+    __thread_reap_one(__atomic_exchange_n(&g_exitedDetached, NULL, __ATOMIC_ACQ_REL));
+}
+
+void __libnx_reap_detached(void)
+{
+    __thread_reap();
+}
 
 void __attribute__((weak)) NX_NORETURN __libnx_exit(int rc);
 
@@ -123,7 +160,9 @@ int __syscall_cond_wait_recursive(_COND_T *cond, _LOCK_RECURSIVE_T *lock, uint64
 struct __pthread_t *__syscall_thread_self(void)
 {
     Thread* t = getThreadVars()->thread_ptr;
-    return t ? (struct __pthread_t *)t : THRD_MAIN_HANDLE;
+    if (!t || t->handle == envGetMainThreadHandle())
+        return THRD_MAIN_HANDLE;
+    return (struct __pthread_t *)t;
 }
 
 void __syscall_thread_exit(void *value)
@@ -133,7 +172,18 @@ void __syscall_thread_exit(void *value)
         exit(EXIT_FAILURE);
 
     thread->rc = value;
-    threadExit();
+
+    // Run cleanups before DT_EXITING so a TLS destructor or racing detach
+    // never deadlocks joining the exiting thread.
+    __libnx_thread_cleanup();
+
+    int state = DT_JOINABLE;
+    __atomic_compare_exchange_n(&thread->detach_state, &state, DT_EXITING,
+                                false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (state == DT_DETACHED)
+        __thread_reap_one(__atomic_exchange_n(&g_exitedDetached, thread, __ATOMIC_ACQ_REL));
+
+    __libnx_thread_exit();
 }
 
 typedef struct
@@ -161,8 +211,13 @@ static void __thread_entry(void* __arg)
     __syscall_thread_exit(rc);
 }
 
-int __syscall_thread_create(struct __pthread_t **thread, void* (*func)(void*), void *arg, void *stack_addr, size_t stack_size)
+static int __thread_create_impl(struct __pthread_t **thread, void* (*func)(void*), void *arg,
+                                void *stack_addr, size_t stack_size, int detachstate)
 {
+    if (!thread || !func)
+        return EINVAL;
+    if (detachstate != PTHREAD_CREATE_DETACHED && detachstate != PTHREAD_CREATE_JOINABLE)
+        return EINVAL;
     if (((uintptr_t)stack_addr & 0xFFF) || (stack_size & 0xFFF))
         return EINVAL;
     if (!stack_size)
@@ -170,6 +225,10 @@ int __syscall_thread_create(struct __pthread_t **thread, void* (*func)(void*), v
 
     Result rc;
     *thread = NULL;
+
+    __thread_reap();
+
+    const bool detached = (detachstate == PTHREAD_CREATE_DETACHED);
 
     u64 core_mask = 0;
     rc = svcGetInfo(&core_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
@@ -179,6 +238,8 @@ int __syscall_thread_create(struct __pthread_t **thread, void* (*func)(void*), v
     struct __pthread_t* t = (struct __pthread_t*)__libnx_alloc(sizeof(struct __pthread_t));
     if (!t)
         return ENOMEM;
+    t->rc = NULL;
+    t->detach_state = detached ? DT_DETACHED : DT_JOINABLE;
 
     __entry_args info;
     info.func = func;
@@ -195,16 +256,19 @@ int __syscall_thread_create(struct __pthread_t **thread, void* (*func)(void*), v
     if (R_FAILED(rc))
         goto _error2;
 
+    *thread = t;
+
     rc = threadStart(&t->thr);
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        *thread = NULL;
         goto _error2;
+    }
 
     mutexLock(&info.mutex);
     while (!info.thread_started)
         condvarWait(&info.cond, &info.mutex);
     mutexUnlock(&info.mutex);
 
-    *thread = t;
     return 0;
 
 _error2:
@@ -214,27 +278,70 @@ _error1:
     return ENOMEM;
 }
 
-void* __syscall_thread_join(struct __pthread_t *thread)
+int __syscall_thread_create_ex(struct __pthread_t **thread, void* (*func)(void*), void *arg, const pthread_attr_t *attr)
 {
-    if (thread == THRD_MAIN_HANDLE)
-        return NULL;
+    if (attr && attr->stacksize < 0)
+        return EINVAL;
+    void *stack_addr = attr ? attr->stackaddr : NULL;
+    size_t stack_size = attr ? (size_t)attr->stacksize : 0;
+    int detachstate = attr ? attr->detachstate : PTHREAD_CREATE_JOINABLE;
+    return __thread_create_impl(thread, func, arg, stack_addr, stack_size, detachstate);
+}
+
+int __syscall_thread_create(struct __pthread_t **thread, void* (*func)(void*), void *arg, void *stack_addr, size_t stack_size)
+{
+    return __thread_create_impl(thread, func, arg, stack_addr, stack_size, PTHREAD_CREATE_JOINABLE);
+}
+
+int __syscall_thread_join_ex(struct __pthread_t *thread, void **value_ptr)
+{
+    if (!thread || thread == THRD_MAIN_HANDLE)
+        return EINVAL;
+    if (thread == __syscall_thread_self())
+        return EDEADLK;
+    if (__atomic_load_n(&thread->detach_state, __ATOMIC_SEQ_CST) == DT_DETACHED)
+        return EINVAL;
 
     Result rc = threadWaitForExit(&thread->thr);
     if (R_FAILED(rc))
-        return NULL;
+        return EIO;
 
-    void* ret = thread->rc;
-    threadClose(&thread->thr);
-    __libnx_free(thread);
+    if (value_ptr)
+        *value_ptr = thread->rc;
+    __thread_free(thread);
+    __thread_reap();
+    return 0;
+}
 
+void* __syscall_thread_join(struct __pthread_t *thread)
+{
+    void *ret = NULL;
+    __syscall_thread_join_ex(thread, &ret);
     return ret;
 }
 
-/* Unsupported
 int __syscall_thread_detach(struct __pthread_t *thread)
 {
+    if (!thread)
+        return EINVAL;
+    if (thread == THRD_MAIN_HANDLE) {
+        __thread_reap();
+        return 0;
+    }
+
+    int state = DT_JOINABLE;
+    if (__atomic_compare_exchange_n(&thread->detach_state, &state, DT_DETACHED,
+                                    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        __thread_reap();
+        return 0;
+    }
+    if (state == DT_DETACHED)
+        return EINVAL;
+
+    // DT_EXITING: thread finished cleanup without handing off; wait and free.
+    __syscall_thread_join_ex(thread, NULL);
+    return 0;
 }
-*/
 
 int __syscall_tls_create(uint32_t *key, void (*destructor)(void*))
 {

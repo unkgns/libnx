@@ -44,3 +44,4 @@ NX_INLINE size_t getTlsStartOffset(void)
 
 void __libnx_thread_cleanup(void);
 void NX_NORETURN __libnx_thread_exit(void);
+void __libnx_reap_detached(void);

@@ -183,5 +183,5 @@ bool _mi_prim_thread_is_in_threadpool(void) {
 }
 
 void _mi_prim_thread_yield(void) {
-  svcSleepThread(0);
+  svcSleepThread(YieldType_ToAnyThread);
 }

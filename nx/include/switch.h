@@ -38,6 +38,8 @@ extern "C" {
 #include "switch/kernel/jit.h"
 #include "switch/kernel/barrier.h"
 
+#include "switch/memory/heap.h"
+
 #include "switch/sf/hipc.h"
 #include "switch/sf/cmif.h"
 #include "switch/sf/service.h"

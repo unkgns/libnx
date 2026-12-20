@@ -2,3 +2,8 @@ debug
 release
 lib
 
+debug-malloc
+release-malloc
+debug-malloc-init
+release-malloc-init
+

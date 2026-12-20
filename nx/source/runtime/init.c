@@ -179,6 +179,20 @@ void __attribute__((weak)) __libnx_init(void* ctx, Handle main_thread, void* sav
     // Build argc/argv if present
     argvSetup();
 
+    // With the mimalloc allocator (source/malloc/malloc.c) linked, the
+    // rest of the heap goes to it before anything allocates. Without it,
+    // newlib's malloc uses the heap through sbrk. libnx.a's copy of this
+    // file (source/malloc_init) refers to the allocator strongly, so that
+    // linking libnx.a brings it in; libnx_core.a's refers to it weakly.
+#ifdef LIBNX_MALLOC_LINKED
+    extern void _mallocInitialize(void);
+    _mallocInitialize();
+#else
+    extern void _mallocInitialize(void) __attribute__((weak));
+    if (_mallocInitialize)
+        _mallocInitialize();
+#endif
+
     // Initialize services.
     __appInit();
 

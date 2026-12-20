@@ -211,6 +211,12 @@ void threadExit(void) {
         }
     }
 
+    // libnx_malloc.a's allocator, when linked, releases the thread's
+    // pages, after the TLS destructors, which can still free memory.
+    extern void _mallocThreadExit(void) __attribute__((weak));
+    if (_mallocThreadExit)
+        _mallocThreadExit();
+
     mutexLock(&g_threadMutex);
     *t->prev_next = t->next;
     if (t->next)

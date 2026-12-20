@@ -17,9 +17,23 @@ include $(DEVKITPRO)/devkitA64/base_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	nx
 #BUILD		:=	build
-SOURCES		:=	source/arm source/kernel source/sf source/services source/crypto source/nvidia source/nvidia/ioctl source/display source/audio source/applets source/runtime source/runtime/devices source/runtime/util source/runtime/util/utf
+SOURCES		:=	source/arm source/kernel source/sf source/services source/crypto source/nvidia source/nvidia/ioctl source/display source/audio source/applets source/runtime source/runtime/devices source/runtime/util source/runtime/util/utf source/memory
 DATA		:=	data
 INCLUDES	:=	include external/bsd/include
+
+# MALLOC=1 builds libnx_malloc.a, the mimalloc allocator, on its own;
+# the rest of the library is libnx_core.a.
+ifeq ($(MALLOC),1)
+SOURCES		:=	source/malloc
+DATA		:=
+INCLUDES	+=	external/mimalloc/include
+endif
+# MALLOC_INIT=1 builds libnx_malloc_init.a: __libnx_init with a strong
+# reference to the allocator, which takes the place of init.o in libnx.a.
+ifeq ($(MALLOC_INIT),1)
+SOURCES		:=	source/malloc_init
+DATA		:=
+endif
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -83,7 +97,7 @@ export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
 			-I. \
 			-iquote $(CURDIR)/include/switch/
 
-.PHONY: clean all lib/libnx.a lib/libnxd.a
+.PHONY: clean all lib/libnx.a lib/libnxd.a lib/libnx_core.a lib/libnx_cored.a lib/libnx_malloc.a lib/libnx_mallocd.a
 
 #---------------------------------------------------------------------------------
 all: lib/libnx.a lib/libnxd.a
@@ -110,24 +124,97 @@ release:
 debug:
 	@[ -d $@ ] || mkdir -p $@
 
-lib/libnx.a : lib release $(SOURCES) $(INCLUDES)
+release-malloc:
+	@[ -d $@ ] || mkdir -p $@
+
+debug-malloc:
+	@[ -d $@ ] || mkdir -p $@
+
+release-malloc-init:
+	@[ -d $@ ] || mkdir -p $@
+
+debug-malloc-init:
+	@[ -d $@ ] || mkdir -p $@
+
+# mimalloc's own functions and data (mi_*, _mi_*, __mi_*) become local
+# symbols of malloc.o: nothing else in libnx uses them, and a program that
+# bundles its own mimalloc then links without multiple definitions. Only the
+# allocator entry points of source/malloc/malloc.c stay global.
+define localize_mimalloc
+	@$(PREFIX)objcopy --wildcard --localize-symbol='mi_*' \
+		--localize-symbol='_mi_*' --localize-symbol='__mi_*' $(1)
+endef
+
+# libnx.a is the whole library, one ordinary archive: libnx_core.a with
+# libnx_malloc_init.a's __libnx_init in place of init.o, and the mimalloc
+# allocator (libnx_malloc.a) in place of heap.o, whose heap figures are
+# newlib's.
+define merge_nx
+	@rm -f $(1) $(1).tmp
+	@printf 'create %s\naddlib %s\ndelete init.o\ndelete heap.o\naddlib %s\naddlib %s\nsave\nend\n' \
+		$(1).tmp $(2) $(4) $(3) | $(AR) -M
+	@$(AR) s $(1).tmp
+	@mv $(1).tmp $(1)
+endef
+
+lib/libnx.a : lib/libnx_core.a | lib
+	@$(MAKE) --no-print-directory MALLOC=1 lib/libnx_malloc.a
+	@$(MAKE) --no-print-directory MALLOC_INIT=1 lib/libnx_malloc_init.a
+	$(call merge_nx,$@,lib/libnx_core.a,lib/libnx_malloc.a,lib/libnx_malloc_init.a)
+
+lib/libnxd.a : lib/libnx_cored.a | lib
+	@$(MAKE) --no-print-directory MALLOC=1 lib/libnx_mallocd.a
+	@$(MAKE) --no-print-directory MALLOC_INIT=1 lib/libnx_malloc_initd.a
+	$(call merge_nx,$@,lib/libnx_cored.a,lib/libnx_mallocd.a,lib/libnx_malloc_initd.a)
+
+lib/libnx_core.a : lib release $(SOURCES) $(INCLUDES)
 	@$(MAKE) BUILD=release OUTPUT=$(CURDIR)/$@ \
 	BUILD_CFLAGS="-DNDEBUG=1 -O2" \
 	DEPSDIR=$(CURDIR)/release \
 	--no-print-directory -C release \
 	-f $(CURDIR)/Makefile
 
-lib/libnxd.a : lib debug $(SOURCES) $(INCLUDES)
+lib/libnx_cored.a : lib debug $(SOURCES) $(INCLUDES)
 	@$(MAKE) BUILD=debug OUTPUT=$(CURDIR)/$@ \
 	BUILD_CFLAGS="-DDEBUG=1 -Og" \
 	DEPSDIR=$(CURDIR)/debug \
 	--no-print-directory -C debug \
 	-f $(CURDIR)/Makefile
 
+lib/libnx_malloc.a : lib release-malloc $(SOURCES) $(INCLUDES)
+	@$(MAKE) BUILD=release-malloc MALLOC=1 OUTPUT=$(CURDIR)/$@ \
+	BUILD_CFLAGS="-DNDEBUG=1 -O2" \
+	DEPSDIR=$(CURDIR)/release-malloc \
+	--no-print-directory -C release-malloc \
+	-f $(CURDIR)/Makefile
+	$(call localize_mimalloc,$@)
+
+lib/libnx_mallocd.a : lib debug-malloc $(SOURCES) $(INCLUDES)
+	@$(MAKE) BUILD=debug-malloc MALLOC=1 OUTPUT=$(CURDIR)/$@ \
+	BUILD_CFLAGS="-DDEBUG=1 -Og" \
+	DEPSDIR=$(CURDIR)/debug-malloc \
+	--no-print-directory -C debug-malloc \
+	-f $(CURDIR)/Makefile
+	$(call localize_mimalloc,$@)
+
+lib/libnx_malloc_init.a : lib release-malloc-init $(SOURCES) $(INCLUDES)
+	@$(MAKE) BUILD=release-malloc-init MALLOC_INIT=1 OUTPUT=$(CURDIR)/$@ \
+	BUILD_CFLAGS="-DNDEBUG=1 -O2" \
+	DEPSDIR=$(CURDIR)/release-malloc-init \
+	--no-print-directory -C release-malloc-init \
+	-f $(CURDIR)/Makefile
+
+lib/libnx_malloc_initd.a : lib debug-malloc-init $(SOURCES) $(INCLUDES)
+	@$(MAKE) BUILD=debug-malloc-init MALLOC_INIT=1 OUTPUT=$(CURDIR)/$@ \
+	BUILD_CFLAGS="-DDEBUG=1 -Og" \
+	DEPSDIR=$(CURDIR)/debug-malloc-init \
+	--no-print-directory -C debug-malloc-init \
+	-f $(CURDIR)/Makefile
+
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
-	@rm -fr release debug lib docs internal_docs
+	@rm -fr release debug release-malloc debug-malloc release-malloc-init debug-malloc-init lib docs internal_docs
 
 #---------------------------------------------------------------------------------
 else

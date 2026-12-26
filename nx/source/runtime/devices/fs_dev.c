@@ -29,9 +29,9 @@ static int fsdev_translate_error(Result error);
 static int       fsdev_open(struct _reent *r, void *fileStruct, const char *path, int flags, int mode);
 static int       fsdev_close(struct _reent *r, void *fd);
 static ssize_t   fsdev_write(struct _reent *r, void *fd, const char *ptr, size_t len);
-static ssize_t   fsdev_write_safe(struct _reent *r, void *fd, const char *ptr, size_t len);
+static ssize_t   fsdev_pwrite(struct _reent *r, void *fd, const char *ptr, size_t len, off_t off);
 static ssize_t   fsdev_read(struct _reent *r, void *fd, char *ptr, size_t len);
-static ssize_t   fsdev_read_safe(struct _reent *r, void *fd, char *ptr, size_t len);
+static ssize_t   fsdev_pread(struct _reent *r, void *fd, char *ptr, size_t len, off_t off);
 static off_t     fsdev_seek(struct _reent *r, void *fd, off_t pos, int dir);
 static int       fsdev_fstat(struct _reent *r, void *fd, struct stat *st);
 static int       fsdev_stat(struct _reent *r, const char *file, struct stat *st);
@@ -93,6 +93,8 @@ fsdev_devoptab =
   .rmdir_r      = fsdev_rmdir,
   // symlinks aren't supported so alias lstat to stat
   .lstat_r      = fsdev_stat,
+  .pread_r      = fsdev_pread,
+  .pwrite_r     = fsdev_pwrite,
 };
 
 typedef struct
@@ -764,24 +766,84 @@ fsdev_close(struct _reent *r,
   return -1;
 }
 
-/*! Write to an open file
+/*! Write to an open file at a given offset using an internal buffer
  *
- *  @param[in,out] r   newlib reentrancy struct
- *  @param[in,out] fd  Pointer to fsdev_file_t
- *  @param[in]     ptr Pointer to data to write
- *  @param[in]     len Length of data to write
+ *  @param[in,out] r    newlib reentrancy struct
+ *  @param[in,out] file Pointer to fsdev_file_t
+ *  @param[in]     ptr  Pointer to data to write
+ *  @param[in]     len  Length of data to write
+ *  @param[in]     pos  File offset to write at
  *
  *  @returns number of bytes written
  *  @returns -1 for error
  */
 static ssize_t
-fsdev_write(struct _reent *r,
-           void          *fd,
-           const char    *ptr,
-           size_t        len)
+fsdev_pwrite_safe(struct _reent *r,
+                  fsdev_file_t  *file,
+                  const char    *ptr,
+                  size_t         len,
+                  s64            pos)
 {
   Result      rc;
+  size_t      bytesWritten = 0;
 
+  /* Copy to internal buffer and transfer in chunks.
+   * You cannot use FS read/write with certain memory.
+   */
+  char tmp_buffer[0x1000];
+  while(len > 0)
+  {
+    size_t toWrite = len;
+    if(toWrite > sizeof(tmp_buffer))
+      toWrite = sizeof(tmp_buffer);
+
+    /* copy to internal buffer */
+    memcpy(tmp_buffer, ptr, toWrite);
+
+    /* write the data */
+    rc = fsFileWrite(&file->fd, pos, tmp_buffer, toWrite, FsWriteOption_None);
+
+    if(R_FAILED(rc))
+    {
+      /* return partial transfer */
+      if(bytesWritten > 0)
+        return bytesWritten;
+
+      r->_errno = fsdev_translate_error(rc);
+      return -1;
+    }
+
+    /* check if this is synchronous or not */
+    if(file->flags & O_SYNC)
+      fsFileFlush(&file->fd);
+
+    pos          += toWrite;
+    bytesWritten += toWrite;
+    ptr          += toWrite;
+    len          -= toWrite;
+  }
+
+  return bytesWritten;
+}
+
+/*! Write to an open file at a given offset
+ *
+ *  @param[in,out] r   newlib reentrancy struct
+ *  @param[in,out] fd  Pointer to fsdev_file_t
+ *  @param[in]     ptr Pointer to data to write
+ *  @param[in]     len Length of data to write
+ *  @param[in]     off File offset to write at
+ *
+ *  @returns number of bytes written
+ *  @returns -1 for error
+ */
+static ssize_t
+fsdev_pwrite(struct _reent *r,
+             void          *fd,
+             const char    *ptr,
+             size_t         len,
+             off_t          off)
+{
   /* get pointer to our data */
   fsdev_file_t *file = (fsdev_file_t*)fd;
 
@@ -792,27 +854,20 @@ fsdev_write(struct _reent *r,
     return -1;
   }
 
-  if(file->flags & O_APPEND)
+  if(off < 0)
   {
-    /* append means write from the end of the file */
-    rc = fsFileGetSize(&file->fd, &file->offset);
-    if(R_FAILED(rc))
-    {
-      r->_errno = fsdev_translate_error(rc);
-      return -1;
-    }
+    r->_errno = EINVAL;
+    return -1;
   }
 
-  rc = fsFileWrite(&file->fd, file->offset, ptr, len, FsWriteOption_None);
+  Result rc = fsFileWrite(&file->fd, off, ptr, len, FsWriteOption_None);
   if(R_VALUE(rc) == 0xD401)
-    return fsdev_write_safe(r, fd, ptr, len);
+    return fsdev_pwrite_safe(r, file, ptr, len, off);
   if(R_FAILED(rc))
   {
     r->_errno = fsdev_translate_error(rc);
     return -1;
   }
-
-  file->offset += len;
 
   /* check if this is synchronous or not */
   if(file->flags & O_SYNC)
@@ -832,54 +887,146 @@ fsdev_write(struct _reent *r,
  *  @returns -1 for error
  */
 static ssize_t
-fsdev_write_safe(struct _reent *r,
-                void          *fd,
-                const char    *ptr,
-                size_t        len)
+fsdev_write(struct _reent *r,
+           void          *fd,
+           const char    *ptr,
+           size_t        len)
 {
-  Result      rc;
-  size_t      bytesWritten = 0;
-
   /* get pointer to our data */
   fsdev_file_t *file = (fsdev_file_t*)fd;
 
-  /* Copy to internal buffer and transfer in chunks.
+  /* check that the file was opened with write access */
+  if((file->flags & O_ACCMODE) == O_RDONLY)
+  {
+    r->_errno = EBADF;
+    return -1;
+  }
+
+  if(file->flags & O_APPEND)
+  {
+    /* append means write from the end of the file */
+    Result rc = fsFileGetSize(&file->fd, &file->offset);
+    if(R_FAILED(rc))
+    {
+      r->_errno = fsdev_translate_error(rc);
+      return -1;
+    }
+  }
+
+  ssize_t written = fsdev_pwrite(r, fd, ptr, len, file->offset);
+  if(written > 0)
+    file->offset += written;
+
+  return written;
+}
+
+/*! Read from an open file at a given offset using an internal buffer
+ *
+ *  @param[in,out] r    newlib reentrancy struct
+ *  @param[in,out] file Pointer to fsdev_file_t
+ *  @param[out]    ptr  Pointer to buffer to read into
+ *  @param[in]     len  Length of data to read
+ *  @param[in]     pos  File offset to read from
+ *
+ *  @returns number of bytes read
+ *  @returns -1 for error
+ */
+static ssize_t
+fsdev_pread_safe(struct _reent *r,
+                 fsdev_file_t  *file,
+                 char          *ptr,
+                 size_t         len,
+                 s64            pos)
+{
+  Result      rc;
+  u64         bytesRead = 0, bytes = 0;
+
+  /* Transfer in chunks with internal buffer.
    * You cannot use FS read/write with certain memory.
    */
   char tmp_buffer[0x1000];
   while(len > 0)
   {
-    size_t toWrite = len;
-    if(toWrite > sizeof(tmp_buffer))
-      toWrite = sizeof(tmp_buffer);
+    u64 toRead = len;
+    if(toRead > sizeof(tmp_buffer))
+      toRead = sizeof(tmp_buffer);
 
-    /* copy to internal buffer */
-    memcpy(tmp_buffer, ptr, toWrite);
+    /* read the data */
+    rc = fsFileRead(&file->fd, pos, tmp_buffer, toRead, FsReadOption_None, &bytes);
 
-    /* write the data */
-    rc = fsFileWrite(&file->fd, file->offset, tmp_buffer, toWrite, FsWriteOption_None);
+    if(bytes > toRead)
+      bytes = toRead;
+
+    /* copy from internal buffer */
+    memcpy(ptr, tmp_buffer, bytes);
 
     if(R_FAILED(rc))
     {
       /* return partial transfer */
-      if(bytesWritten > 0)
-        return bytesWritten;
+      if(bytesRead > 0)
+        return bytesRead;
 
       r->_errno = fsdev_translate_error(rc);
       return -1;
     }
 
-    /* check if this is synchronous or not */
-    if(file->flags & O_SYNC)
-      fsFileFlush(&file->fd);
+    pos       += bytes;
+    bytesRead += bytes;
+    ptr       += bytes;
+    len       -= bytes;
 
-    file->offset += toWrite;
-    bytesWritten += toWrite;
-    ptr          += toWrite;
-    len          -= toWrite;
+    if(bytes < toRead)
+      break;
   }
 
-  return bytesWritten;
+  return bytesRead;
+}
+
+/*! Read from an open file at a given offset
+ *
+ *  @param[in,out] r   newlib reentrancy struct
+ *  @param[in,out] fd  Pointer to fsdev_file_t
+ *  @param[out]    ptr Pointer to buffer to read into
+ *  @param[in]     len Length of data to read
+ *  @param[in]     off File offset to read from
+ *
+ *  @returns number of bytes read
+ *  @returns -1 for error
+ */
+static ssize_t
+fsdev_pread(struct _reent *r,
+            void          *fd,
+            char          *ptr,
+            size_t         len,
+            off_t          off)
+{
+  u64 bytes = 0;
+
+  /* get pointer to our data */
+  fsdev_file_t *file = (fsdev_file_t*)fd;
+
+  /* check that the file was opened with read access */
+  if((file->flags & O_ACCMODE) == O_WRONLY)
+  {
+    r->_errno = EBADF;
+    return -1;
+  }
+
+  if(off < 0)
+  {
+    r->_errno = EINVAL;
+    return -1;
+  }
+
+  /* read the data */
+  Result rc = fsFileRead(&file->fd, off, ptr, len, FsReadOption_None, &bytes);
+  if(R_VALUE(rc) == 0xD401)
+    return fsdev_pread_safe(r, file, ptr, len, off);
+  if(R_SUCCEEDED(rc))
+    return (ssize_t)bytes;
+
+  r->_errno = fsdev_translate_error(rc);
+  return -1;
 }
 
 /*! Read from an open file
@@ -898,92 +1045,15 @@ fsdev_read(struct _reent *r,
           char          *ptr,
           size_t         len)
 {
-  Result      rc;
-  u64         bytes;
-
   /* get pointer to our data */
   fsdev_file_t *file = (fsdev_file_t*)fd;
-
-  /* check that the file was opened with read access */
-  if((file->flags & O_ACCMODE) == O_WRONLY)
-  {
-    r->_errno = EBADF;
-    return -1;
-  }
-
-  /* read the data */
-  rc = fsFileRead(&file->fd, file->offset, ptr, len, FsReadOption_None, &bytes);
-  if(R_VALUE(rc) == 0xD401)
-    return fsdev_read_safe(r, fd, ptr, len);
-  if(R_SUCCEEDED(rc))
+  ssize_t rd = fsdev_pread(r, fd, ptr, len, file->offset);
+  if(rd > 0)
   {
     /* update current file offset */
-    file->offset += bytes;
-    return (ssize_t)bytes;
+    file->offset += rd;
   }
-
-  r->_errno = fsdev_translate_error(rc);
-  return -1;
-}
-
-/*! Read from an open file
- *
- *  @param[in,out] r   newlib reentrancy struct
- *  @param[in,out] fd  Pointer to fsdev_file_t
- *  @param[out]    ptr Pointer to buffer to read into
- *  @param[in]     len Length of data to read
- *
- *  @returns number of bytes written
- *  @returns -1 for error
- */
-static ssize_t
-fsdev_read_safe(struct _reent *r,
-                void          *fd,
-                char          *ptr,
-                size_t        len)
-{
-  Result      rc;
-  u64         bytesRead = 0, bytes = 0;
-
-  /* get pointer to our data */
-  fsdev_file_t *file = (fsdev_file_t*)fd;
-
-  /* Transfer in chunks with internal buffer.
-   * You cannot use FS read/write with certain memory.
-   */
-  char tmp_buffer[0x1000];
-  while(len > 0)
-  {
-    u64 toRead = len;
-    if(toRead > sizeof(tmp_buffer))
-      toRead = sizeof(tmp_buffer);
-
-    /* read the data */
-    rc = fsFileRead(&file->fd, file->offset, tmp_buffer, toRead, FsReadOption_None, &bytes);
-
-    if(bytes > toRead)
-      bytes = toRead;
-
-    /* copy from internal buffer */
-    memcpy(ptr, tmp_buffer, bytes);
-
-    if(R_FAILED(rc))
-    {
-      /* return partial transfer */
-      if(bytesRead > 0)
-        return bytesRead;
-
-      r->_errno = fsdev_translate_error(rc);
-      return -1;
-    }
-
-    file->offset += bytes;
-    bytesRead    += bytes;
-    ptr          += bytes;
-    len          -= bytes;
-  }
-
-  return bytesRead;
+  return rd;
 }
 
 /*! Update an open file's current offset
@@ -1255,6 +1325,95 @@ fsdev_chdir(struct _reent *r,
   return -1;
 }
 
+static void
+fsdev_normalize_path(const char *in, char out[FS_MAX_PATH])
+{
+  size_t len = 0;
+  out[len++] = '/';
+  const char *p = in;
+
+  while(*p)
+  {
+    while(*p == '/')
+      ++p;
+    if(!*p)
+      break;
+
+    const char *seg = p;
+    while(*p && *p != '/')
+      ++p;
+    size_t seg_len = (size_t)(p - seg);
+
+    if(seg_len == 1 && seg[0] == '.')
+      continue;
+    if(seg_len == 2 && seg[0] == '.' && seg[1] == '.')
+    {
+      while(len > 1 && out[len - 1] != '/')
+        --len;
+      if(len > 1)
+        --len;
+      continue;
+    }
+
+    if(len > 1 && len + 1 < FS_MAX_PATH)
+      out[len++] = '/';
+    if(len + seg_len >= FS_MAX_PATH)
+      seg_len = FS_MAX_PATH - 1 - len;
+    memcpy(out + len, seg, seg_len);
+    len += seg_len;
+  }
+
+  out[len] = '\0';
+}
+
+static bool
+fsdev_same_path(const char *a, const char *b)
+{
+  if(strcmp(a, b) == 0)
+    return true;
+  char na[FS_MAX_PATH];
+  char nb[FS_MAX_PATH];
+  fsdev_normalize_path(a, na);
+  fsdev_normalize_path(b, nb);
+  return strcmp(na, nb) == 0;
+}
+
+static int
+fsdev_delete_dir_checked(fsdev_fsdevice *device, const char *fs_path, int *out_errno)
+{
+  Result rc = fsFsDeleteDirectory(&device->fs, fs_path);
+  if(R_SUCCEEDED(rc))
+    return 0;
+
+  int err = fsdev_translate_error(rc);
+  /* Emulators may report unmapped errors on non-empty directories or PathNotFound on files. */
+  if(err == EIO || err == ENOENT)
+  {
+    FsDirEntryType type;
+    if(R_SUCCEEDED(fsFsGetEntryType(&device->fs, fs_path, &type)))
+    {
+      if(type == FsDirEntryType_File)
+      {
+        err = ENOTDIR;
+      }
+      else if(type == FsDirEntryType_Dir && err == EIO)
+      {
+        FsDir dir;
+        if(R_SUCCEEDED(fsFsOpenDirectory(&device->fs, fs_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &dir)))
+        {
+          s64 count = 0;
+          if(R_SUCCEEDED(fsDirGetEntryCount(&dir, &count)) && count > 0)
+            err = ENOTEMPTY;
+          fsDirClose(&dir);
+        }
+      }
+    }
+  }
+
+  *out_errno = err;
+  return -1;
+}
+
 /*! Rename a file
  *
  *  @param[in,out] r       newlib reentrancy struct
@@ -1282,25 +1441,69 @@ fsdev_rename(struct _reent *r,
     return -1;
 
   rc = fsFsGetEntryType(&device->fs, fs_path_old, &type);
-  if(R_SUCCEEDED(rc))
+  if(R_FAILED(rc))
   {
-    if(type == FsDirEntryType_Dir)
-    {
-      rc = fsFsRenameDirectory(&device->fs, fs_path_old, fs_path_new);
-      if(R_SUCCEEDED(rc))
+    r->_errno = fsdev_translate_error(rc);
+    return -1;
+  }
+
+  if(fsdev_same_path(fs_path_old, fs_path_new))
+    return 0;
+
+  if(type == FsDirEntryType_Dir)
+  {
+    rc = fsFsRenameDirectory(&device->fs, fs_path_old, fs_path_new);
+    if(R_SUCCEEDED(rc))
       return 0;
-    }
-    else if(type == FsDirEntryType_File)
+
+    if(R_VALUE(rc) == 0x402)
     {
-      rc = fsFsRenameFile(&device->fs, fs_path_old, fs_path_new);
-      if(R_SUCCEEDED(rc))
+      FsDirEntryType new_type;
+      if(R_SUCCEEDED(fsFsGetEntryType(&device->fs, fs_path_new, &new_type)))
+      {
+        if(new_type != FsDirEntryType_Dir)
+        {
+          r->_errno = ENOTDIR;
+          return -1;
+        }
+        if(fsdev_delete_dir_checked(device, fs_path_new, &r->_errno) != 0)
+          return -1;
+        rc = fsFsRenameDirectory(&device->fs, fs_path_old, fs_path_new);
+        if(R_SUCCEEDED(rc))
+          return 0;
+      }
+    }
+  }
+  else if(type == FsDirEntryType_File)
+  {
+    rc = fsFsRenameFile(&device->fs, fs_path_old, fs_path_new);
+    if(R_SUCCEEDED(rc))
       return 0;
-    }
-    else
+
+    if(R_VALUE(rc) == 0x402)
     {
-      r->_errno = EINVAL;
-      return -1;
+      FsDirEntryType new_type;
+      if(R_SUCCEEDED(fsFsGetEntryType(&device->fs, fs_path_new, &new_type)))
+      {
+        if(new_type == FsDirEntryType_Dir)
+        {
+          r->_errno = EISDIR;
+          return -1;
+        }
+        rc = fsFsDeleteFile(&device->fs, fs_path_new);
+        if(R_SUCCEEDED(rc))
+        {
+          rc = fsFsRenameFile(&device->fs, fs_path_old, fs_path_new);
+          if(R_SUCCEEDED(rc))
+            return 0;
+        }
+      }
     }
+  }
+  else
+  {
+    r->_errno = EINVAL;
+    return -1;
   }
 
   r->_errno = fsdev_translate_error(rc);
@@ -1671,19 +1874,13 @@ static int
 fsdev_rmdir(struct _reent *r,
            const char    *name)
 {
-  Result  rc;
   char   *fs_path = __nx_dev_path_buf;
   fsdev_fsdevice *device = r->deviceData;
 
   if(fsdev_getfspath(r, name, &device, fs_path)==-1)
     return -1;
 
-  rc = fsFsDeleteDirectory(&device->fs, fs_path);
-  if(R_SUCCEEDED(rc))
-    return 0;
-
-  r->_errno = fsdev_translate_error(rc);
-  return -1;
+  return fsdev_delete_dir_checked(device, fs_path, &r->_errno);
 }
 
 Result
@@ -1732,10 +1929,16 @@ typedef struct
 static const error_map_t error_table[] =
 {
   /* keep this list sorted! */
-  { 0x202, ENOENT,          },
-  { 0x402, EEXIST,          },
+  { 0x202,    ENOENT,       },
+  { 0x402,    EEXIST,       },
+  { 0xE02,    EBUSY,        },
+  { 0x1002,   ENOTEMPTY,    },
   { 0x2EE202, EINVAL,       },
+  { 0x2EE402, EINVAL,       },
   { 0x2EE602, ENAMETOOLONG, },
+  { 0x2EE802, EINVAL,       },
+  { 0x307602, EPERM,        },
+  { 0x320002, EACCES,       },
 };
 static const size_t num_errors = sizeof(error_table)/sizeof(error_table[0]);
 
@@ -1777,6 +1980,9 @@ fsdev_translate_error(Result error)
 
   if(rc != NULL)
     return rc->error;
+
+  if(R_MODULE(error) == 2 && R_DESCRIPTION(error) >= 30 && R_DESCRIPTION(error) <= 45)
+    return ENOSPC;
 
   return EIO;
 }

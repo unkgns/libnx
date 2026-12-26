@@ -129,6 +129,7 @@ static bool _romfs_read_chk(romfs_mount *mount, u64 offset, void* buffer, u64 si
 static int       romfs_open(struct _reent *r, void *fileStruct, const char *path, int flags, int mode);
 static int       romfs_close(struct _reent *r, void *fd);
 static ssize_t   romfs_read(struct _reent *r, void *fd, char *ptr, size_t len);
+static ssize_t   romfs_pread(struct _reent *r, void *fd, char *ptr, size_t len, off_t off);
 static off_t     romfs_seek(struct _reent *r, void *fd, off_t pos, int dir);
 static int       romfs_fstat(struct _reent *r, void *fd, struct stat *st);
 static int       romfs_stat(struct _reent *r, const char *path, struct stat *st);
@@ -171,6 +172,7 @@ static const devoptab_t romFS_devoptab =
     .dirclose_r   = romfs_dirclose,
     // symlinks aren't supported so alias lstat to stat
     .lstat_r      = romfs_stat,
+    .pread_r      = romfs_pread,
 };
 
 static bool romfs_initialised = false;
@@ -661,29 +663,39 @@ int romfs_close(struct _reent *r, void *fd)
     return 0;
 }
 
-ssize_t romfs_read(struct _reent *r, void *fd, char *ptr, size_t len)
+ssize_t romfs_pread(struct _reent *r, void *fd, char *ptr, size_t len, off_t off)
 {
     romfs_fileobj* file = (romfs_fileobj*)fd;
-    u64 endPos = file->pos + len;
+    if (off < 0)
+    {
+        r->_errno = EINVAL;
+        return -1;
+    }
 
+    u64 pos = (u64)off;
     /* check if past end-of-file */
-    if(file->pos >= file->file->dataSize)
+    if (pos >= file->file->dataSize)
         return 0;
 
     /* truncate the read to end-of-file */
-    if(endPos > file->file->dataSize)
-        endPos = file->file->dataSize;
-    len = endPos - file->pos;
+    if (len > file->file->dataSize - pos)
+        len = file->file->dataSize - pos;
 
-    ssize_t adv = _romfs_read(file->mount, file->offset + file->pos, ptr, len);
-    if(adv >= 0)
-    {
-        file->pos += adv;
+    ssize_t adv = _romfs_read(file->mount, file->offset + pos, ptr, len);
+    if (adv >= 0)
         return adv;
-    }
 
     r->_errno = EIO;
     return -1;
+}
+
+ssize_t romfs_read(struct _reent *r, void *fd, char *ptr, size_t len)
+{
+    romfs_fileobj* file = (romfs_fileobj*)fd;
+    ssize_t adv = romfs_pread(r, fd, ptr, len, (off_t)file->pos);
+    if (adv > 0)
+        file->pos += adv;
+    return adv;
 }
 
 off_t romfs_seek(struct _reent *r, void *fd, off_t pos, int dir)
